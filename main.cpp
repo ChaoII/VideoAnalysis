@@ -1,108 +1,198 @@
 #include <iostream>
-#include "src/video_decode_play.h"
-#include "src/push_opencv_rtsp.h"
+#include <csignal>
+#include <thread>
+#include <chrono>
+#include <atomic>
 #include <memory>
-#include <opencv2/core/utils/logger.hpp>
-#include "capi/video_push_api.h"
+#include <iomanip>
+#include "src/video_decode_thread.h"
+#include "src/video_encode_thread.h"
+#include "src/video_analysis_thread.h"
+
 
 extern "C" {
 #include "libavfilter/avfilter.h"
-#include "libavutil/avutil.h"
-#include "libswresample/swresample.h"
-#include "libpostproc/postprocess.h"
 }
 
-int test_push() {
+std::atomic<bool> g_running{true};
 
-    cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_SILENT);
-    cv::VideoCapture cap(0);
-    cap.set(cv::CAP_PROP_FRAME_WIDTH,640);
-    cap.set(cv::CAP_PROP_FRAME_HEIGHT,480);
-    if (!cap.isOpened()) {
-        std::cout << "无法打开摄像头！" << std::endl;
-        return -1;
-    }
-
-    auto pushUtils = new PushOpenCVRtsp(std::make_unique<PushStreamParameter>());
-    pushUtils->set_hw_accel("h264_nvenc");
-
-    pushUtils->set_resolution(640, 480);
-    pushUtils->set_frame_rate(10);
-    pushUtils->start();
-    namedWindow("test", cv::WINDOW_AUTOSIZE);
-    while (true) {
-        cv::Mat frame;
-        bool bSuccess = cap.read(frame);
-        flip(frame, frame, 1);
-        pushUtils->push_src_frame(std::move(frame.clone()));
-        if (!bSuccess) {
-            std::cout << "" << std::endl;
-            break;
-        }
-        imshow("test", frame);
-        if (cv::waitKey(1) == 'q') {
-            break;
-        }
-    }
-    cap.release();
-    cv::destroyAllWindows();
-    delete pushUtils;
-    return 0;
+void signal_handler(int signal) {
+    std::cout << "\n[Main] Received signal " << signal << ", shutting down..." << std::endl;
+    g_running = false;
 }
 
-int test_push_c() {
-    cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_SILENT);
-    cv::VideoCapture cap(0);
-    if (!cap.isOpened()) {
-        std::cout << "无法打开摄像头！" << std::endl;
-        return -1;
+// 性能监控线程
+class PerformanceMonitor {
+public:
+    PerformanceMonitor(VideoDecode* decode, VideoEncode* encode, VideoAnalysis* analysis = nullptr)
+        : decode_(decode), encode_(encode), analysis_(analysis), running_(false) {
     }
-    // 初始化推流参数
-    auto params = vp_init_push_stream_parameter();
-    auto handle = vp_create_push_stream_context(params);
-    // 创建完成后，推流参数可以释放
-    vp_free_push_stream_parameter(params);
-    // 设置推流编码硬件加速
-    vp_set_push_stream_hw_accel(handle, "h264_nvenc");
-    // 开启推流线程
-    vp_start_push_stream_thread(handle);
-    namedWindow("test", cv::WINDOW_AUTOSIZE);
-    while (true) {
-        cv::Mat frame;
-        bool bSuccess = cap.read(frame);
-        flip(frame, frame, 1);
-        // 开始往推流队列添加帧
-        vp_enqueue_push_stream_frame(handle, frame.data, frame.cols, frame.rows, frame.channels());
-        if (!bSuccess) {
-            std::cout << "" << std::endl;
-            break;
-        }
-        imshow("test", frame);
-        if (cv::waitKey(1) == 'q') {
-            break;
+
+    void start() {
+        running_ = true;
+        monitor_thread_ = std::thread(&PerformanceMonitor::monitor_loop, this);
+    }
+
+    void stop() {
+        running_ = false;
+        if (monitor_thread_.joinable()) {
+            monitor_thread_.join();
         }
     }
-    cap.release();
-    cv::destroyAllWindows();
-    // 释放推流上下文
-    vp_free_push_stream_context(handle);
-    return 0;
+
+private:
+    void monitor_loop() {
+        while (running_) {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+
+            std::cout << "\n========== Performance Stats ==========\n";
+
+            if (decode_) {
+                auto stats = decode_->get_stats();
+                std::cout << "[Decode] FPS: " << std::fixed << std::setprecision(2) << stats.fps
+                    << " | Decoded: " << stats.frames_decoded
+                    << " | Dropped: " << stats.frames_dropped
+                    << " | Queue: " << stats.queue_size << "\n";
+            }
+
+            std::cout << "[Encode] Queue: " << (encode_ ? encode_->get_queue_size() : 0) << "\n";
+
+            if (analysis_) {
+                auto stats = analysis_->get_stats();
+                std::cout << "[Analysis] FPS: " << std::fixed << std::setprecision(2) << stats.fps
+                    << " | Processed: " << stats.frames_processed
+                    << " | Queue: " << stats.queue_size << "\n";
+            }
+
+            std::cout << "========================================\n";
+        }
+    }
+
+    VideoDecode* decode_;
+    VideoEncode* encode_;
+    VideoAnalysis* analysis_;
+    std::atomic<bool> running_;
+    std::thread monitor_thread_;
+};
+
+void test_decode() {
+    // 注册 Ctrl+C 信号处理
+    std::signal(SIGINT, signal_handler);
+    std::signal(SIGTERM, signal_handler);
+
+    FrameQueue queue(30);
+    av_log_set_level(AV_LOG_INFO);
+    VideoDecode decode("juren.mp4", "cuda", &queue);
+    decode.start();
+    EncodeParameter parameter;
+    parameter.hw_accel = "h264_nvenc";
+    parameter.out_url = "rtsp://127.0.0.1:554/live/test";
+    // parameter.out_url = "output123.mp4";
+    parameter.frame_rate = 25;
+    parameter.gop_size = 15;
+    VideoEncode encode(parameter, &queue);
+    encode.start();
+
+    // 启动性能监控
+    PerformanceMonitor monitor(&decode, &encode, nullptr);
+    monitor.start();
+
+    // 等待退出信号
+    while (g_running) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    monitor.stop();
+
+    decode.stop();
+    encode.stop();
+
+    std::cout << "\n[Main] Test decode completed" << std::endl;
 }
 
-void test_play() {
-    av_log_set_level(AV_LOG_DEBUG); //启用日志
-    //执行ffmpeg -hwaccels 查看硬解码设备
-    VideoDecodePlay player("rtsp://localhost/live/test3", "cuda");
-    if (!player.init_parameters()) return;
-    player.play("cece");
+void test_analysis() {
+    // 注册 Ctrl+C 信号处理
+    std::signal(SIGINT, signal_handler);
+    std::signal(SIGTERM, signal_handler);
+
+    FrameQueue queue(30);
+    av_log_set_level(AV_LOG_INFO);
+    VideoDecode decode("ch02_20251216073439_3_0_3350.mp4", "cuda", &queue);
+    decode.start();
+
+    VideoAnalysis analysis("zhgd_det_20251219.onnx", true);
+    analysis.set_size({1280, 1280});
+    analysis.start(&queue);
+
+    // 启动性能监控（仅解码和分析）
+    PerformanceMonitor monitor(&decode, nullptr, &analysis);
+    monitor.start();
+
+    // 等待退出信号
+    while (g_running) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    monitor.stop();
+
+    decode.stop();
+    analysis.stop();
+
+    std::cout << "\n[Main] Test analysis completed" << std::endl;
+}
+
+// 完整流水线：解码 -> AI分析 -> 编码推流
+void test_full_pipeline() {
+    std::signal(SIGINT, signal_handler);
+    std::signal(SIGTERM, signal_handler);
+
+    FrameQueue decode_to_analysis_queue(20); // 解码->分析队列
+
+    av_log_set_level(AV_LOG_INFO);
+
+    // 解码线程
+    VideoDecode decode("juren.mp4", "cuda", &decode_to_analysis_queue);
+    decode.start();
+
+    // AI分析线程 - 结果通过回调处理后转到编码队列
+    VideoAnalysis analysis("zhgd_det_20251219.onnx", true);
+    analysis.start(&decode_to_analysis_queue);
+
+    // 编码线程 - 直接从解码队列取帧（跳过分析结果的队列传递）
+    // 实际应用中，你可能需要两个队列，这里简化处理
+    EncodeParameter parameter;
+    parameter.hw_accel = "h264_nvenc";
+    parameter.out_url = "rtsp://127.0.0.1:554/live/test";
+    parameter.frame_rate = 25;
+    parameter.gop_size = 15;
+    VideoEncode encode(parameter, &decode_to_analysis_queue);
+    encode.start();
+
+    // 启动性能监控
+    PerformanceMonitor monitor(&decode, &encode, &analysis);
+    monitor.start();
+
+    // 等待退出信号
+    while (g_running) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    monitor.stop();
+
+    decode.stop();
+    analysis.stop();
+    encode.stop();
+
+    std::cout << "\n[Main] Full pipeline test completed" << std::endl;
 }
 
 
 int main() {
+    // test_decode();
 
-    // test_play()
-     test_push();
-//    test_push_c();
+    test_analysis();
+
+    // test_push();
+    // test_push_c();
     return 0;
 }
- 

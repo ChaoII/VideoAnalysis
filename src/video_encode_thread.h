@@ -49,14 +49,14 @@ public:
     void set_frame_rate(int frame_rate);
     void set_frame_rate_control(bool enable);
 
+    // 获取队列大小
+    size_t get_queue_size() const;
+
 private:
     int init_hw_device();
     int set_encoder(const AVCodec** encoder) const;
     void initial_av_options(AVDictionary** options);
-    void set_rtsp_dict_options(AVDictionary** dict);
     int transfer_frame_to_encoder(AVFrame* src_frame, AVFrame** dst_frame);
-    // 帧率控制
-    void control_encode_rate();
 
     static bool is_contain(const std::string& str, const std::string& substr) {
         return str.find(substr) != std::string::npos;

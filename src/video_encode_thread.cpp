@@ -98,6 +98,7 @@ void VideoEncode::initial_av_options(AVDictionary** options) {
     if (parameter_.hw_accel.find("nvenc") != std::string::npos) {
         // NVIDIA NVENC 编码器参数 - 优化为极低延迟模式
         av_dict_set(options, "preset", "fast", 0);
+        av_dict_set(options, "tune", "ull", 0);
         av_dict_set(options, "rc", "cbr", 0);
         av_dict_set(options, "zerolatency", "1", 0);
         av_dict_set(options, "delay", "0", 0);
@@ -126,7 +127,7 @@ void VideoEncode::initial_av_options(AVDictionary** options) {
     }
 
     // 根据输出类型设置参数
-    if (is_network_stream()) {
+    if (is_network_media(parameter_.out_url)) {
         // 网络流参数
         const std::string& url = parameter_.out_url;
         if (url.rfind("rtsp://", 0) == 0) {
@@ -282,7 +283,7 @@ int VideoEncode::open_codec() {
     }
 
     // --- 低延迟/抗卡顿：关闭mux预缓冲 ---
-    if (is_network_stream()) {
+    if (is_network_media(parameter_.out_url)) {
         av_opt_set_double(output_format_context_, "muxdelay", 0.0, 0);
         av_opt_set_double(output_format_context_, "muxpreload", 0.0, 0);
     }
@@ -310,7 +311,7 @@ int VideoEncode::open_codec() {
     // 打开输出文件
     if (!(output_format_context_->oformat->flags & AVFMT_NOFILE)) {
         AVDictionary* io_opts = nullptr;
-        if (is_network_stream()) {
+        if (is_network_media(parameter_.out_url)) {
             const std::string& url = parameter_.out_url;
             if (url.rfind("rtsp://", 0) == 0) {
                 av_dict_set(&io_opts, "rtsp_transport", "tcp", 0);
@@ -622,4 +623,8 @@ void VideoEncode::set_frame_rate(int frame_rate) {
 
 void VideoEncode::set_frame_rate_control(bool enable) {
     parameter_.enable_frame_rate_control = enable;
+}
+
+size_t VideoEncode::get_queue_size() const {
+    return queue_ ? queue_->size() : 0;
 }
